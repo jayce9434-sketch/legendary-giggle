@@ -522,7 +522,9 @@
 
   class MimicBrain {
     constructor(world, lines) {
-      this.w = world; this.lines = lines;
+      this.w = world;
+      // Retire the two stock confusion clips everywhere, including idle reactions.
+      this.lines = lines = lines.filter(l=>l.id!=='what' && l.id!=='wait_what');
       this.byId = Object.fromEntries(lines.map((l) => [l.id, l]));
       this.state = 'dormant'; this.timer = rand(200, 280);
       this.lineSeq = 0; this.killSeq = 0; this.line = null; this.queue = [];
@@ -604,18 +606,31 @@
       if (ex && this.buddy && !(this.conv && now < this.conv.until)) this.conv = { id: this.buddy, until: now + 12000 };
       if (id === 'wanna_hop') this.invited = true;
     }
-    // the payoff to "so guess what": usually nonsense, sometimes it just forgot
+    // Real setup-and-punchline jokes. Keep a separate rotation for each player.
     punchline(now, delay) {
-      const o = { i_forgot: 0.2, rory: 0.12, pickle: 0.14, claudes_plan: 0.12, le_gilla: 0.12, i_cant_code: 0.15, i_dont_know: 0.06 };
-      if (!this.invited) o.wanna_hop = 0.09;
-      this.say(o, now, delay, 2);
+      const id = this.replyTo || (this.conv && this.conv.id) || this.buddy || 'solo';
+      const mm = this.memOf(id);
+      const pool = this.lines.filter(l => l.tags.includes('joke'));
+      if (!pool.length) return this.say('i_dont_know', now, delay, 2);
+      mm.jokes = mm.jokes || [];
+      let fresh = pool.filter(l => !mm.jokes.includes(l.id));
+      if (!fresh.length) { mm.jokes = []; fresh = pool.filter(l => !this.recent.includes(l.id)); }
+      if (!fresh.length) fresh = pool.slice();
+      const unused = fresh.filter(l => !this.recent.includes(l.id));
+      const joke = pick(unused.length ? unused : fresh).id;
+      mm.jokes.push(joke); mm.jokeAt = now;
+      this.queue = this.queue.filter(q => !(q.recipient === id && this.byId[q.id] && this.byId[q.id].tags.includes('joke')));
+      this.say(joke, now, delay, 2, id === 'solo' ? null : id);
     }
     canTalk(now, players, recipient) {
       if (this.line || now - this.lastLineEnd < 260) return false;
       const mh = this.myHead();
       const nearby = players.filter(p => M.dist(p.head, mh) < 11);
       const target = recipient && players.find(p => p.id === recipient);
-      if (target && (target.talking || now - (this.lastTalkBy[target.id] || -1e9) < 280)) return false;
+      if (target && (target.talking || now - (this.lastTalkBy[target.id] || -1e9) < 280)) {
+        // A noisy mic cannot block a finished question forever.
+        if (!this.queue.some(q=>q.kind==='reply' && q.recipient===recipient && now-q.at>=1800)) return false;
+      }
       // A player across the map, or even a different nearby conversation, must not block a reply.
       return recipient ? true
         : !nearby.some(p => p.talking) && now - (this.lastAnyTalk || -1e9) > 350;
@@ -640,7 +655,7 @@
         this.lastTalkBy[p.id] = now; this.lastAnyTalk = now;
       }
       const line = this.line;
-      if (line && !line.checked && now - line.start > 350 && now < line.end - 350 && players.some(p => p.id === line.to && p.talking)) {
+      if (line && !line.checked && !this.byId[line.id]?.tags.includes('joke') && now - line.start > 350 && now < line.end - 350 && players.some(p => p.id === line.to && p.talking)) {
         line.checked = true; if (Math.random() < 0.3) { line.end = now; this.lastCut = line.seq; }
       }
       if (line && now >= line.end) { this.lastLineEnd = now; this.line = null; }
@@ -737,8 +752,9 @@
       if (this.walking && this.buddy === p.id && near < 9) score += 1.5;
       const ex = this.expects[p.id]; if (ex && now < ex.until) score += 2;
       if (I.has('you')) score += .6;
+      if (solo && near<15 && I.has('joke')) score+=3;
       if (solo) score += 2.5;
-      if (!other && ['greet','hear','where','direct_accuse','command','question','wait','face'].some(k => I.has(k))) score += .7;
+      if (!other && ['joke','joke_again','greet','hear','where','direct_accuse','command','question','wait','face'].some(k => I.has(k))) score += .7;
       return score;
     }
     get convPlayer() { return this.conv && this.players ? this.players.find((p) => p.id === this.conv.id) : null; }
@@ -784,6 +800,23 @@
       const mm = this.memOf(p.id);
       this.heardText = ev.text || '';
       mm.said.push({ t: now, I: [...I], text: ev.text || '' }); if (mm.said.length > 40) mm.said.shift();
+      // No transcript is not a question and must not trigger pretend answers.
+      if (I.has('nowords')) {
+        if (this.queue.some(q=>q.recipient===p.id && q.kind==='reply') || this.line?.to===p.id) return;
+        return this.hearTone(p, I, ev, now, reply);
+      }
+      this.queue = this.queue.filter(q => !(q.recipient === p.id && this.byId[q.id] && this.byId[q.id].tags.includes('asr_clarify')));
+      if (!I.has('direct_accuse') && !I.has('quiet') && !I.has('leave') &&
+          (I.has('joke') || (I.has('joke_again') && mm.jokeAt !== undefined && now-mm.jokeAt<45000))) {
+        delete this.expects[p.id]; if (this.expect && this.expect.to===p.id) this.expect=null;
+        return this.punchline(now, .25);
+      }
+      if (I.has('repeat') && mm.lastReply && this.byId[mm.lastReply] && !this.byId[mm.lastReply].tags.includes('asr_clarify')) return S(mm.lastReply, 2, .25);
+      if (I.has('location')) return S(this.w.level === 2 ? 'where_vents' : this.w.level === 3 ? 'where_poolrooms' : 'where_grasslands');
+      if (I.has('help') && !I.has('locate') && !I.has('place_task') && !I.has('place_door')) return S('ask_help');
+      if (I.has('status') && !I.has('joke')) return S('status_explore');
+      if (I.has('listening')) return S('listening');
+
       if (sev >= 2) { this.trustAdd(p.id, -0.5); mm.rude++; } else if (sev === 1) { this.trustAdd(p.id, -0.25); mm.rude++; }
       if (I.has('thanks') || I.has('compliment')) { this.trustAdd(p.id, 0.08); mm.kind++; }
       if (I.has('sorry')) this.trustAdd(p.id, 0.06);
@@ -866,8 +899,8 @@
       if (I.has('gilla') && Math.random() < 0.6) return S('le_gilla');
       if (I.has('invite_game')) return S({ yeah:0.5, alright:0.3, nah:0.2 });
       if (I.has('mention_mimic')) return S({ i_know:.4, one_of_us:.3, what:.3 });
-      if (this.age > 40 && Math.random() < 0.035 && this.cooled('slip', now, 120)) return S('sound_different');
-      if (I.has('nowords')) return this.hearTone(p, I, ev, now, reply);
+      if (!I.has('question') && !I.has('command') && this.age > 40 && Math.random() < 0.035 && this.cooled('slip', now, 120)) return S('sound_different');
+      
       if (I.has('sorry')) return S({ okay: 0.55, alright: 0.45 });
       if (I.has('howareyou')) return S({ im_fine: 0.72, i_dont_know: 0.14, i_cant_answer_that: 0.14 });
       if (I.has('hear')) return S({ yeah: 0.45, yes: 0.35, hello: 0.2 });
@@ -895,29 +928,29 @@
       if (I.has('thanks')) { if (Math.random() < 0.85) S({ no_problem: 0.6, yeah: 0.15, okay: 0.15, alright: 0.1 }); else this.nod(now); return; }
       if (I.has('quiet')) { S({ okay: 0.35, alright: 0.2, why: 0.25, i_dont_want_to: 0.2 }); this.quietUntil = now + 12000; return; }
       if (I.has('scared')) return S({ dont_like_here: 0.5, i_know: 0.3, oh: 0.2 });
-      if (I.has('joke')) return S({ rory: 0.25, pickle: 0.25, le_gilla: 0.2, claudes_plan: 0.15, i_cant_answer_that: 0.15 }); // its idea of a joke
       if (I.has('compliment')) return S({ oh: 0.25, yeah: 0.25, nice: 0.2, thats_crazy: 0.15, i_know: 0.15 });
       if (I.has('scared') && this.w.level > 1 && Math.random() < 0.4) return S('dont_like_here');
       if (I.has('laugh')) return S({ pranked: 0.2, thats_crazy: 0.25, oh: 0.3, yeah: 0.25 });
-      if (I.has('name')) return S({ what: 0.5, yeah: 0.3, yes: 0.2 });
+      if (I.has('name')) return S('listening');
       if (I.has('why')) return S(mm.lastReply === 'not_mimic' ? 'what_did_i_do' : mm.lastReply === 'im_coming' || mm.lastReply === 'follow_me' ? 'lets_go' : { i_dont_know:.7, i_forgot:.3 });
-      if (I.has('ynq')) return S({ i_dont_know: 0.65, what_do_you_mean: 0.25, i_cant_answer_that: 0.1 });
-      if (I.has('question') || I.has('rising')) return S({ i_dont_know: 0.35, i_forgot: 0.2, what_do_you_mean: 0.2, wait_what: 0.15, i_cant_answer_that: 0.1 });
+      if (I.has('ynq')) return S({ i_dont_know: 0.55, unsure: 0.35, i_cant_answer_that: 0.1 });
+      if (I.has('question') || I.has('rising')) return S({ unsure: 0.5, i_dont_know: 0.3, i_cant_answer_that: 0.2 });
       if (I.has('yes')) { if (Math.random() < 0.5) S({ yeah: 0.35, okay: 0.35, alright: 0.3 }); else this.nod(now); return; }
       if (I.has('no')) { if (Math.random() < 0.6) S({ why: 0.4, oh: 0.3, okay: 0.3 }); else this.nod(now); return; }
       if (I.has('ack')) { if (Math.random() < 0.5) S(['ack']); else this.nod(now); return; }
       // just talking (words it has no answer for): reacts like a listener, sometimes only a nod
-      if (Math.random() < 0.92) S({ thats_crazy: 0.22, yeah: 0.23, oh: 0.22, okay: 0.17, what_do_you_mean: 0.16 });
+      if (Math.random() < 0.92) S({ thats_crazy: 0.20, yeah: 0.24, oh: 0.2, okay: 0.2, listening: 0.16 });
       else this.nod(now);
     }
 
-    // When the headset could not load speech recognition it only knows THAT you talked: how long,
-    // and whether your voice went up at the end like a question. It still holds a conversation.
+    // Explicit, rate-limited recognition failures, never "What?" spam.
     hearTone(p, I, ev, now, reply) {
       const mm = this.memOf(p.id);
-      // Don't pretend to understand an utterance that wasn't transcribed.
-      if (!mm.lastReply || now - (mm.lastReplyAt || 0) > 3500) this.say({ wait_what: 0.6, what: 0.3, what_do_you_mean: 0.1 }, now, reply, 2);
-      else this.nod(now);
+      if (mm.lastMissReply !== undefined && now-mm.lastMissReply < 9000) return this.nod(now);
+      const options = ['asr_repeat','asr_unclear','asr_voice_only'];
+      mm.misses = (mm.misses || 0) + 1; mm.lastMissReply = now;
+      this.queue = this.queue.filter(q => !(q.recipient === p.id && this.byId[q.id] && this.byId[q.id].tags.includes('asr_clarify')));
+      this.say(options[(mm.misses-1)%options.length], now, reply, 2);
     }
 
     // what it says next, given what it just said and what you answered

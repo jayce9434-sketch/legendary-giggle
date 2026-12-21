@@ -107,8 +107,8 @@
       else line('NAME: ' + S.name, 80);
       // what the Mimic can hear on this headset, and the last thing it understood (so you can tell if words work)
       const E = A.ears, heard = E && E.lastText && now - E.lastTextT < 12000;
-      const ears = !E || E.mode === 'off' ? 'EARS: NO MIC' : !E.enabled ? 'EARS: MUTED' : E.whisperReady || (E.sr && E.srHits) ? 'EARS: UNDERSTANDS WORDS' : E.worker || E.whisperPending ? 'EARS: LEARNING WORDS ' + (E.loadPct || 0) + '%' : E.whisperSkipped ? 'EARS: WORDS SKIPPED (RETRY NEXT TIME)' : E.whisperFailed && !E.sr ? 'EARS: WORDS FAILED, VOICE ONLY' : E.sr ? 'EARS: TRYING BROWSER WORDS' : 'EARS: VOICE ONLY';
-      if (heard && Math.floor(now / 2500) % 2) line('HEARD: ' + E.lastText.toUpperCase().slice(0, 18), 90, '#9fd8ff');
+      const ears = !E || E.mode === 'off' ? 'EARS: NO MIC' : !E.enabled ? 'EARS: MUTED' : E.whisperReady || (E.sr && E.srHits) ? 'EARS: UNDERSTANDS WORDS' : E.worker || E.whisperPending ? 'EARS: LEARNING WORDS ' + (E.loadPct || 0) + '%' : E.phrases ? 'EARS: LOCAL PHRASES READY' : E.whisperFailed && !E.sr ? 'EARS: WORDS FAILED, VOICE ONLY' : E.sr ? 'EARS: TRYING BROWSER WORDS' : 'EARS: VOICE ONLY';
+      if (heard && Math.floor(now / 2500) % 2) line((E.lastLocal?'MATCHED: ':'HEARD: ') + E.lastText.toUpperCase().slice(0, 18), 90, '#9fd8ff');
       else if (Math.floor(now / 5000) % 2) line(ears, 90, '#9fd8ff');
       else line('ROOM NAME COLOR MIC CODES', 90, '#3f9f3f');
       A.gfx.updateTexture(this.texS, this.scr);

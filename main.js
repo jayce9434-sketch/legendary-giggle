@@ -411,6 +411,13 @@
     sound();
     guard('ambience', () => app.sound.setAmbience(app.level === 2 ? 3 : 2));
     session.addEventListener('select', sound);
+    session.addEventListener('visibilitychange',()=>{
+      if (session.visibilityState!=='visible' || app.vr?.session!==session) return;
+      sound();
+      if (S.mic && app.ears.stream && !app.ears.stream.getAudioTracks().some(t=>t.readyState==='live')) {
+        app.ears.reconnect(app.sound.ctx).then(ok=>{if(ok && S.mic)app.net.setMic(true);}).catch(()=>{app.ears.status='Mic unavailable';});
+      }
+    });
   }
 
   // ---------- settings actions (used by the VR panel)
@@ -434,7 +441,11 @@
     },
     setName(n) { S.name = String(n).toUpperCase().slice(0, 12); save(); app.net.setProfile(S.name, colorHex(S.color)); app.panel.dirty = true; },
     setColor(rgb) { S.color = rgb.map((v) => M.clamp(v | 0, 0, 9)); save(); app.net.setProfile(S.name, colorHex(S.color)); },
-    setMic(on) { S.mic = !!on; save(); app.ears.setEnabled(S.mic); if (!S.mic) app.myEvents = []; app.net.setMic(S.mic); app.panel.dirty = true; if (app.computer) app.computer.drawKeys(); },
+    setMic(on) { S.mic = !!on; save(); app.ears.setEnabled(S.mic);
+      if (S.mic && !app.ears.stream?.getAudioTracks().some(t=>t.readyState==='live')) {
+        app.ears.reconnect(app.sound.ctx).then(ok=>{ if(ok && S.mic) app.net.setMic(true); }).catch(()=>{app.ears.status='Mic unavailable';});
+      }
+      if (!S.mic) app.myEvents = []; app.net.setMic(S.mic); app.panel.dirty = true; if (app.computer) app.computer.drawKeys(); },
     respawn() { if (app.vr) app.loco.spawn(app.world.spawn[0], app.world.spawn[2], app.world.spawnYaw || 0, app.headL); },
     recalibrate() { if (app.vr) { app.cal = { start: null, samples: [] }; app.loco.frozen = true; app.hud.say('Stand up straight and look ahead... measuring your height', 2400); } },
   });
@@ -746,7 +757,7 @@
         if (app.seen.ak !== ak) { app.seen.ak = ak; app.seen.line = ''; app.seen.screech = ak + ':' + (pk.sc || 0); app.seen.kill = pk.k ? ak + ':' + pk.k[1] : ''; app.seen.cut = pk.lc ? ak + ':' + pk.lc : ''; }
         // it got talked over and stopped mid-line
         if (pk.lc) { const ck = ak + ':' + pk.lc; if (ck !== app.seen.cut) { app.seen.cut = ck; if (ck === app.seen.line) { app.sound.stopLine(); app.ears.muteUntil = now + 150; } } }
-        if (pk.l) { const key = ak + ':' + pk.l[1]; if (key !== app.seen.line) { app.seen.line = key; const mon = pk.s === 'c' || pk.f === 'm'; app.sound.playLine(app.lineBuf[pk.l[0]], mon); const l = app.lines.find((x) => x.id === pk.l[0]); if (mimHead && M.dist(mimHead, headW) < (mon ? 30 : 10)) { app.ears.echoText=l && l.text; app.ears.echoStart=now; app.ears.muteUntil=now+((l&&l.dur)||1.5)*(mon?1.36:1)*1000+300; } } }
+        if (pk.l && !['what','wait_what'].includes(pk.l[0])) { const key = ak + ':' + pk.l[1]; if (key !== app.seen.line && app.lineBuf[pk.l[0]] && app.sound.ctx?.state==='running') { app.seen.line = key; const mon = pk.s === 'c' || pk.f === 'm'; app.sound.playLine(app.lineBuf[pk.l[0]], mon); const l = app.lines.find((x) => x.id === pk.l[0]); if (mimHead && M.dist(mimHead, headW) < (mon ? 30 : 10)) { app.ears.echoText=l && l.text; app.ears.echoStart=now; app.ears.muteUntil=now+((l&&l.dur)||1.5)*(mon?1.36:1)*1000+300; } } }
         const sk = ak + ':' + (pk.sc || 0);
         if (pk.sc && sk !== app.seen.screech) { app.seen.screech = sk; app.sound.untransform(mimHead); app.flickerT = now; }
         if (pk.k) { const kk = ak + ':' + pk.k[1]; if (kk !== app.seen.kill) { app.seen.kill = kk; if (pk.k[0] === myId) die(now, 'mimic'); } }
@@ -757,10 +768,11 @@
     guard('events', () => eventFrame(now, dt, myId, rp.all));
     guard('ears', () => {
       const E2 = app.ears;
-      if (E2 && E2.enabled && E2.mode !== 'off') {
-        const est = E2.whisperReady || (E2.sr && E2.srHits) ? 'words' : E2.whisperSkipped ? 'skipped' : E2.whisperFailed && !E2.sr ? 'failed' : 'loading';
-        if (est !== app.earsShown) { app.earsShown = est; if (est === 'words') app.hud.say('THE MIMIC UNDERSTANDS WORDS NOW', 3500); else if (est === 'failed') app.hud.say('WORDS FAILED TO LOAD: VOICE ONLY', 4500); else if (est === 'skipped') app.hud.say('WORDS SKIPPED THIS TIME: LAST LOAD NEVER FINISHED', 5000); }
-        if (E2.lastTextT && E2.lastTextT !== app.heardShownT && (app.heardShown || 0) < 6) { app.heardShownT = E2.lastTextT; app.heardShown = (app.heardShown || 0) + 1; app.hud.say('HEARD: ' + E2.lastText.toUpperCase().slice(0, 30), 2600); }
+      if (E2 && E2.enabled && !E2.stream && !app.reportedMic) { app.reportedMic=true; app.hud.say('MIC UNAVAILABLE · TOGGLE MIC TO RETRY',4200); }
+      if (E2 && E2.enabled && E2.stream && E2.mode !== 'off') {
+        const est = E2.whisperReady || (E2.sr && E2.srHits) ? 'words' : E2.whisperFailed && E2.phrases ? 'local' : E2.whisperFailed ? 'failed' : 'loading';
+        if (est !== app.earsShown) { app.earsShown = est; if (est === 'words') app.hud.say('THE MIMIC UNDERSTANDS WORDS NOW', 3500); else if (est === 'failed') app.hud.say('WORDS FAILED TO LOAD: VOICE ONLY', 4500); else if (est === 'local') app.hud.say('LOCAL PHRASES · TRY TELL ME A JOKE', 3700); }
+        if (E2.lastTextT && E2.lastTextT !== app.heardShownT) { app.heardShownT = E2.lastTextT; app.hud.say((E2.lastLocal?'MATCHED: ':'HEARD: ') + E2.lastText.toUpperCase().slice(0, 48), 2600); }
       }
     });
     const copyOut = guard('copy', () => copyFrame(now, dt, headW, headQW, handW, vr.fing, scale, right0), null) || { draw: [], tags: [] };

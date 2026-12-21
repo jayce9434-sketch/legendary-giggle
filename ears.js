@@ -37,7 +37,14 @@
     thanks: W(['thanks?', 'thank (?:you|u)', 'ty', 'thx', 'appreciate it']),
     compliment: W(['(?:i )?like your', 'love your', 'nice (?:color|colour|name|one)', 'cool', 'awesome', "you'?re (?:cool|nice|funny|good)", 'good job', 'well done', 'nice']),
     scared: W(['scared', 'scary', 'creepy', 'afraid', 'spooky', 'terrified', 'freaking me out', 'freaky']),
-    joke: W(['tell (?:me )?a joke', 'joke', 'say something funny']),
+    joke: W(['jokes?', 'say something funny', 'make (?:me|us) laugh', 'tell (?:me|us) something funny', 'be funny', 'tell (?:me |us )?(?:a |another )(?:jock|choke|joe|joak)']),
+    joke_again: W(['another one', 'another joke', 'one more', 'try again', 'not funny', "wasn'?t funny", 'better one', 'that was bad', 'tell me more']),
+    help: W(['help me', 'help us', 'need help', 'can you help', 'could you help']),
+    location: W(['where are we', 'where am i', 'what level', 'what is this place', "what'?s this place", 'what map']),
+    listening: W(['are you listening', 'are you paying attention', 'listen to me', 'can you understand me']),
+    status: W(['what is happening', "what'?s going on", 'what happened', 'what is going on']),
+    repeat: W(['say that again', 'repeat that', 'what did you say', 'say it again', 'come again']),
+    
     quiet: W(['be quiet', 'shush', 'shh+', 'hush', 'stop talking', 'quiet']),
     question: /^(?:what|why(?! not)|how|when|where|who|which|do|does|did|are|is|can|could|will|would|have|has|should|was|were|am)\b/i,
     whq: /^(?:what|why(?! not)|how|when|where|who|which|whose)\b/i,
@@ -73,6 +80,8 @@
     for (const [k, re] of Object.entries(INTENTS)) if (re.test(t.trim())) intents.push(k);
     const add = k => { if (!intents.includes(k)) intents.push(k); };
     const remove = k => { const i = intents.indexOf(k); if (i >= 0) intents.splice(i, 1); };
+    if (/\b(?:do not|don't|stop|quit|no more) (?:tell(?:ing)? )?(?:me )?(?:a |any )?jokes?\b/.test(t)) { remove('joke');remove('joke_again');add('quiet'); }
+    if (/\b(?:can you|could you|please|just) say something\b/.test(t)) add('hear');
     // Commands and questions must be distinguished from mentions or negated commands.
     if (/\b(?:do not|don't|stop|quit) (?:following|follow|coming|come|chasing|chase)(?: me| us)?\b/.test(t)) { add('leave'); remove('command'); }
     if (/\b(?:wait for me|wait up|hold up|give me a second|stay here|hang on)\b/.test(t)) { add('wait'); remove('command'); }
@@ -130,13 +139,13 @@ async function load(base) {
   }
   postMessage({ type: 'fail' });
 }
-onmessage = async (e) => {
+self.onmessage = async (e) => {
   const d = e.data;
   if (d.type === 'load') load(d.base || '');
   else if (d.type === 'asr') {
     if (!pipe) { postMessage({ type: 'text', id: d.id, text: '' }); return; }
     try { const out = await pipe(d.audio, { return_timestamps: false }); postMessage({ type: 'text', id: d.id, text: (out && out.text) || '' }); }
-    catch (err) { postMessage({ type: 'text', id: d.id, text: '' }); }
+    catch (err) { postMessage({ type: 'inferenceError', id: d.id, msg:String(err) }); }
   }
 };`;
 
@@ -154,17 +163,37 @@ onmessage = async (e) => {
     async request() {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { this.status = 'No microphone on this browser'; return false; }
       try {
-        this.stream = await Promise.race([navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 20000))]);
+        let expired=false,timer;
+        const opening=navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+        opening.then(stream=>{ if(expired) stream.getTracks().forEach(t=>t.stop()); },()=>{});
+        try { this.stream = await Promise.race([opening,new Promise((_,reject)=>{ timer=setTimeout(()=>{expired=true;reject(new Error('timeout'));},20000); })]); }
+        finally { clearTimeout(timer); }
+        this.stream.getAudioTracks().forEach(track=>track.enabled=this.enabled);
         this.status = 'Microphone ready';
         return true;
       } catch (e) { this.status = 'Microphone blocked'; return false; }
     }
 
+    async reconnect(ctx) {
+      if (!this.enabled || this.opening || !ctx) return false;
+      this.opening=true;
+      try {
+        if (!this.stream?.getAudioTracks().some(t=>t.readyState==='live')) {
+          if (!await this.request() || !this.enabled) return false;
+        }
+        if (!this.ctx) this.attach(ctx);
+        else {
+          this.src.disconnect(); this.src=ctx.createMediaStreamSource(this.stream);
+          this.src.connect(this.hp); this.clearConversation(); this.setEnabled(true);
+        }
+        return true;
+      } finally { this.opening=false; }
+    }
     attach(ctx) {
       if (!this.stream || this.ctx) return;
       this.ctx = ctx;
       const src = (this.src = ctx.createMediaStreamSource(this.stream));
-      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 120;
+      const hp = this.hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 120;
       this.an = ctx.createAnalyser(); this.an.fftSize = 1024;
       this.buf = new Float32Array(this.an.fftSize);
       src.connect(hp); hp.connect(this.an);
@@ -174,13 +203,27 @@ onmessage = async (e) => {
       this.mode = 'voice'; this.status = this.enabled ? 'Hears your voice' : 'Microphone muted';
       // Always keep a pre-roll recorder running, even while the model downloads.
       try { this.recordFrom(hp); } catch (e) { this.lastWarn = 'recorder: ' + (e && e.message); }
-      this.startSR();
+      this.startPhrases(); this.startSR();
       // Don't waste headset memory on two engines until the browser has proven it is unreliable.
       if (!this.sr) this.startWhisper(src);
       else {
         this.whisperPending = true;
         setTimeout(() => { this.whisperPending = false; if (!this.sr || !this.srHits) this.startWhisper(src); }, 4500);
       }
+    }
+    startPhrases() {
+      if (!this.enabled || this.phrases || !self.Worker) return;
+      try {
+        const w = this.phrases = new Worker(new URL('phrases.js?v=voice4', document.baseURI));
+        w.onmessage = ({data}) => {
+          if (w !== this.phrases || !this.enabled) return;
+          const e=this.events.find(x=>x.seq===data.id && x.pending && !x.taken);
+          if (!e) return;
+          e.checking=false; e.phrase=data.phrase;
+          if (!e.browser && !e.worker && !e.finals.length) this.fallback(e, performance.now());
+        };
+        w.onerror = () => { if (w===this.phrases) { w.terminate();this.phrases=null; } };
+      } catch (_) { this.phrases=null; }
     }
     startSR() {
       if (!this.enabled || this.sr || this.srDisabled) return;
@@ -202,9 +245,15 @@ onmessage = async (e) => {
           if (finals.length || interim.length) this.gotBrowser(finals.join(' '), interim.join(' '), conf);
         };
         r.onend = () => {
-          if (this.enabled && this.sr === r) setTimeout(() => { if (this.sr === r && this.enabled) { try { r.start(); } catch (e) {} } }, 350);
+          if (this.enabled && this.sr === r) setTimeout(() => { if (this.sr === r && this.enabled) { try { r.start(); } catch (e) { this.dropSR(); } } }, 350);
         };
-        r.onerror = e => { if (this.sr === r && !['no-speech', 'aborted'].includes(e.error)) this.dropSR(); };
+        r.onerror = e => {
+          if (this.sr !== r || ['no-speech', 'aborted'].includes(e.error)) return;
+          this.lastWarn = 'browser recognizer: ' + e.error;
+          this.startWhisper(this.src);
+          if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) this.dropSR(true);
+          // Transient network failures use the onend retry, not permanent disable.
+        };
         r.start();
       } catch (e) { this.sr = null; }
     }
@@ -219,7 +268,10 @@ onmessage = async (e) => {
       } else {
         this.mode = this.whisperReady ? 'words' : 'voice';
         this.status = this.whisperReady ? 'Understands your words' : 'Hears your voice';
-        if (this.ctx) { this.startSR(); if (!this.sr) this.startWhisper(this.src); }
+        if (this.ctx) {
+          this.srDisabled=false; this.whisperFailed=false; this.retries=0;
+          this.startPhrases(); this.startSR(); if (!this.sr) this.startWhisper(this.src);
+        }
       }
     }
     clearConversation() {
@@ -228,13 +280,14 @@ onmessage = async (e) => {
     }
 
     // the browser's recogniser is there but does nothing useful: stop it and load our own
-    dropSR() {
+    dropSR(fatal = false) {
       if (!this.sr) return;
-      const r = this.sr; this.sr = null; this.srDisabled = true; this.stopped = true;
+      const r = this.sr; this.sr = null; this.srDisabled = fatal; this.stopped = true;
       try { r.onend = null; r.abort(); } catch (e) {}
       this.stopped = false;
       if (this.whisperReady) { this.mode = 'words'; this.status = 'Understands your words'; } else { this.mode = 'voice'; this.status = this.worker ? 'Hears your voice · learning words' : 'Hears your voice'; }
       if (this.enabled) this.startWhisper(this.src);
+      if (this.enabled && !fatal && !this.whisperReady) setTimeout(() => this.startSR(), 900);
     }
     // the word download did not finish the last two times (the page crashed or was closed mid-way):
     // skip it once so the game itself always runs, then try again on the next visit
@@ -248,30 +301,48 @@ onmessage = async (e) => {
     wordsDone() { try { localStorage.setItem('vorm.wordsTry', '0'); } catch (e) {} }
     whisperFail(why) {
       if (this.whisperFailed) return;
-      this.whisperFailed = true; this.lastWarn = why || this.lastWarn;
+      this.whisperReady = false; this.whisperFailed = true; this.lastWarn = why || this.lastWarn;
       if (this.worker) { try { this.worker.terminate(); } catch (e) {} }
-      this.worker = null; clearTimeout(this.loadWatch);
-      if (!this.sr && this.enabled) { this.mode = 'voice'; this.status = 'Hears your voice (words failed to load)'; }
+      this.worker = null; clearTimeout(this.inferTimer); clearTimeout(this.loadWatch); this.asrBusy = null; this.asrJobs.length = 0;
+      if (this.enabled) {
+        this.mode = this.srHits ? 'words' : 'voice';
+        this.status = this.phrases ? 'Local phrases ready' : 'Speech unavailable · toggle MIC to retry';
+        if (!this.srDisabled) this.startSR();
+        if ((this.retries||0)<2 && this.src) {
+          this.retries=(this.retries||0)+1;
+          clearTimeout(this.retryTimer);
+          this.retryTimer=setTimeout(()=>{
+            if (this.enabled && this.whisperFailed && !this.worker && !this.srHits) {
+              this.whisperFailed=false; this.startWhisper(this.src);
+            }
+          }, this.retries*15000);
+        }
+      }
     }
     startWhisper(src) {
       if (!this.enabled || this.worker || this.whisperFailed || this.whisperReady || !self.Worker || !src || !this.ctx) return;
-      if (!this.triesLeft()) { this.whisperSkipped = true; this.whisperFail('skipped: the last loads did not finish'); return; }
+      // Never permanently skip word recognition because a previous visit ended mid-download.
+      if (!this.triesLeft()) this.wordsDone();
       try {
-        this.worker = new Worker(URL.createObjectURL(new Blob([WORKER], { type: 'text/javascript' })), { type: 'module' });
+        const url=URL.createObjectURL(new Blob([WORKER], {type:'text/javascript'}));
+        try { this.worker=new Worker(url, {type:'module'}); } finally { URL.revokeObjectURL(url); }
       } catch (e) { this.worker = null; this.whisperFail(String(e && e.message || e)); this.wordsDone(); return; }
       this.status = 'Hears your voice · learning words 0%';
       // no news for two minutes: give up instead of 'learning words 0%' forever
       const watch = () => { clearTimeout(this.loadWatch); this.loadWatch = setTimeout(() => { if (!this.whisperReady) { this.whisperFail('download stalled'); this.wordsDone(); } }, 120000); };
       watch();
-      this.worker.onerror = (e) => { if (!this.whisperReady) { this.whisperFail('worker: ' + ((e && e.message) || 'could not start')); this.wordsDone(); } };
+      const activeWorker=this.worker;
+      this.worker.onerror = (e) => { if (this.worker===activeWorker) { this.whisperFail('worker: ' + (e.message || 'could not start')); this.wordsDone(); } };
       this.worker.onmessage = (e) => {
+        if (this.worker!==activeWorker) return;
         const d = e.data || {};
         if (d.type === 'progress') { watch(); this.loadPct = Math.round(d.p) || 0; if (!this.sr) this.status = `Hears your voice · learning words ${this.loadPct}%`; }
         else if (d.type === 'ready') { clearTimeout(this.loadWatch); this.whisperReady = true; this.mode = 'words'; if (this.enabled) this.status = 'Understands your words'; this.wordsDone(); this.pumpASR(); }
         else if (d.type === 'warn') this.lastWarn = d.msg;
         else if (d.type === 'fail') { this.whisperFail('download blocked'); this.wordsDone(); }
+        else if (d.type === 'inferenceError') { this.whisperFail(d.msg); }
         else if (d.type === 'text') {
-          if (this.asrBusy === d.id) this.asrBusy = null;
+          if (this.asrBusy === d.id) { this.asrBusy = null; clearTimeout(this.inferTimer); }
           this.gotText(d.text, d.id); this.pumpASR();
         }
       };
@@ -307,24 +378,24 @@ onmessage = async (e) => {
         const k = rms < this.floor ? 0.07 : 0.0005;
         this.floor = Math.min(0.035, Math.max(0.0015, this.floor + (rms - this.floor) * k));
       }
-      const thr = Math.max(this.floor * 2.4, 0.007);
+      const thr = Math.max(this.floor * 1.9, 0.0045);
       if (!this.talking) {
         this.above = rms > thr * (muted ? 2.2 : 1) ? (this.above || 0) + dt : 0;
         // Echo cancellation remains on; during playback require stronger sustained speech,
         // allowing a real player to interrupt the NPC without recognizing quiet speaker bleed.
-        if (this.above >= (muted ? 160 : 65)) this.startUtt(now);
+        if (this.above >= (muted ? 150 : 45)) this.startUtt(now);
       } else if (this.u) {
         const u = this.u; u.peak = Math.max(u.peak, rms);
         if (rms > thr * 0.65) u.lastLoud = now;
         if (this.context && this.context.to && (!u.context || !u.context.to)) u.context = this.context;
         if (rms > thr && this.pan && now - (this.lastPitch || 0) > 80) { this.lastPitch = now; const f0 = this.pitch(); if (f0) u.f0.push([now, f0]); }
-        if (now - u.lastLoud > 550 || now - u.start > 10000) this.endUtt(now);
+        if (now - u.lastLoud > 700 || now - u.start > 10000) this.endUtt(now);
       }
     }
     startUtt(now) {
       this.talking = true; this.above = 0;
       this.u = { start: now, lastLoud: now, peak: this.level, f0: [], finals: [], interim: '', conf: 0, context: this.context };
-      if (this.rec) { this.rec.chunks = this.rec.pre.slice(); this.rec.on = true; }
+      if (this.rec) { this.rec.chunks = this.rec.pre.splice(0); this.rec.on = true; }
     }
     // pitch of the voice right now (normalised autocorrelation on a 2x downsampled window), or 0
     pitch() {
@@ -378,33 +449,72 @@ onmessage = async (e) => {
       const u = this.u; this.talking = false; this.u = null;
       const audio = this.audio16(); if (!u) return;
       const dur = (u.lastLoud - u.start + 70) / 1000;
-      if (dur < 0.15 && !u.finals.length) return;
+      if (dur < 0.10 && !u.finals.length && !u.interim) return;
       const pros = this.prosody(u, dur);
       const ev = { seq: ++this.seq, t: now, dur, peak: u.peak, sev: 0, intents: ['speech', 'nowords'].concat(pros),
-        pros, text: '', pending: true, deadline: now + (this.sr ? (u.finals.length ? 180 : 1700) : 100), audio, browser: !!this.sr,
+        pros, text: '', pending: true, deadline: now + (this.sr ? (u.finals.length ? 180 : 2600) : 100), audio, browser: !!this.sr,
         finals: u.finals, interim: u.interim, conf: u.conf, context: u.context, names: this.names.slice() };
       this.events.push(ev);
       if (this.events.length > 24) this.events.splice(0, this.events.length - 24);
-      if (!this.sr) this.fallback(ev, now);
+      if (this.phrases && audio && !ev.finals.length && now>this.muteUntil && audio.length<80000) {
+        try { this.phrases.postMessage({id:ev.seq,audio}); ev.checking=true; }
+        catch (_) { ev.checking=false; }
+      }
+      if (!this.sr && u.finals.length) this.resolve(ev.seq,u.finals.join(' '));
+      else if (!this.sr) this.fallback(ev, now);
     }
     gotBrowser(final, interim, conf) {
       const now = performance.now();
       if (!this.enabled) return;
-      // Oldest outstanding utterance wins; a result during active speech stays on that utterance.
-      const waiting = this.events.find(e => e.pending && e.browser && !e.worker && now <= e.deadline);
+      final = String(final || '').trim(); interim = String(interim || '').trim();
+      // Keep finals even when VAD misses a quiet/short utterance, or a recognizer
+      // finishes after its original deadline. Native finals are independent of VAD.
+      const waiting = this.events.find(e => !e.taken && e.pending && now - e.t < (this.talking?450:3500) && (!e.finals.length || e.browser) && (e.browser || e.waitingModel || e.worker));
       const u = waiting || (this.talking ? this.u : null);
-      if (!u) return; // delayed/echo result: never create phantom speech events
-      if (final && !u.finals.includes(final.trim())) { u.finals.push(final.trim()); u.interim = ''; u.conf = Math.max(u.conf || 0, conf || 0); }
-      if (interim) u.interim = interim.trim();
-      if (waiting && final) waiting.deadline = Math.min(waiting.deadline, now + 250);
+      if (u) {
+        if (final && !u.finals.includes(final)) { u.finals.push(final); u.interim = ''; u.conf = Math.max(u.conf || 0, conf || 0); }
+        if (interim && !final) u.interim = interim;
+        if (waiting && final) {
+          waiting.waitingModel = false; waiting.worker = false; waiting.browser = true;
+          // Resolve the final promptly, even if a model was still loading.
+          waiting.deadline = now + 180;
+        }
+        return;
+      }
+      if (!final) return;
+      const norm = x => String(x || '').toLowerCase().replace(/[^a-z0-9 ]/g,'').replace(/ +/g,' ').trim();
+      const clean = norm(final);
+      if (!clean || (now < this.muteUntil + 400 && clean === norm(this.echoText))) return;
+      if (this.events.some(e => e.text && Math.abs(now-e.t)<2700 && (norm(e.text) === clean || (e.local && e.intents.includes('joke') && understand(final).intents.includes('joke'))))) return;
+      // With no matching audio event, the speech API itself detected the utterance.
+      const ev = { seq: ++this.seq, t: now, dur: Math.max(.4, final.split(/\s+/).length*.22), peak: this.level,
+        sev:0, intents: [], pros: [], text:'', pending:true, deadline:now, browser:false, audio:null,
+        finals:[final], interim:'', conf:conf || 0, context:this.context, names:this.names.slice() };
+      this.events.push(ev);
+      if (this.events.length > 24) this.events.splice(0,this.events.length-24);
+      this.nativeSuccess(); this.resolve(ev.seq, final);
+    }
+    nativeSuccess() {
+      this.srHits = (this.srHits || 0) + 1; this.srMiss = 0; this.mode = 'words';
+      this.status = 'Understands your words (browser)';
     }
     fallback(ev, now) {
       ev.browser = false;
-      if (this.whisperReady && this.worker && ev.audio && this.asrJobs.length < 3) {
-        ev.worker = true; ev.deadline = now + 12000; this.asrJobs.push(ev); this.pumpASR();
+      if (ev.interim && !this.whisperReady) return this.resolve(ev.seq,ev.interim);
+      if (!this.whisperReady && ev.phrase) return this.resolve(ev.seq,ev.phrase);
+      if (!this.whisperReady && ev.checking && now-ev.t<1200) {
+        ev.deadline=ev.t+1200; return;
+      }
+      if (this.whisperReady && this.worker && ev.audio && this.asrJobs.length < 4) {
+        ev.waitingModel = false; ev.worker = true; ev.deadline = Math.min(ev.t+14500,now+14000); this.asrJobs.push(ev); this.pumpASR();
       } else {
-        if (!this.whisperPending && !this.sr && !this.whisperReady) this.startWhisper(this.src);
-        this.resolve(ev.seq, ev.interim || ''); // interim is better than guessing, but marked uncertain
+        if (!this.whisperPending && !this.whisperReady) this.startWhisper(this.src);
+        // The model may take time to download. Keep recent recorded speech rather
+        // than immediately emitting a meaningless voice-only reply.
+        if (ev.audio && (this.worker || this.whisperPending) && !this.whisperFailed && !this.whisperReady && now-ev.t < 11000 && !ev.interim) {
+          ev.waitingModel = true; ev.deadline = ev.t+11000; return;
+        }
+        this.resolve(ev.seq, ev.interim || '');
       }
     }
     pumpASR() {
@@ -413,6 +523,8 @@ onmessage = async (e) => {
         const ev = this.asrJobs.shift();
         if (!ev.pending || ev.taken || !ev.audio) continue;
         this.asrBusy = ev.seq;
+        clearTimeout(this.inferTimer);
+        this.inferTimer=setTimeout(()=>{ if(this.asrBusy===ev.seq) this.whisperFail('speech inference stalled'); },13500);
         const audio = ev.audio; ev.audio = null;
         try { this.worker.postMessage({ type: 'asr', id: ev.seq, audio }, [audio.buffer]); }
         catch (e) { this.asrBusy = null; this.resolve(ev.seq, ev.interim || ''); continue; }
@@ -422,13 +534,17 @@ onmessage = async (e) => {
     gotText(text, id) {
       if (!id || !this.enabled) return;
       const ev = this.events.find(e => e.seq === id);
-      if (!ev || ev.taken || !ev.pending) return;
+      if (!ev || ev.taken || !ev.pending || !ev.worker || ev.browser) return;
       this.resolve(id, text || ev.interim || '');
     }
     resolve(id, text) {
       const ev = this.events.find(e => e.seq === id);
       if (!ev || ev.taken || !ev.pending) return;
-      const clean = String(text || '').trim().slice(0, 400);
+      const raw = String(text || '').trim().slice(0,400);
+      const useLocal = ev.phrase && (!raw || /^(?:you|what|wait what|huh|\[.*\])[.!?]*$/i.test(raw)) && !ev.finals.length;
+      const clean = useLocal ? ev.phrase : raw;
+      ev.local = !!(ev.phrase && clean===ev.phrase && !ev.finals.length && !ev.interim);
+      if(ev.local) { this.status='Local phrase matched'; this.lastLocal=true; } else this.lastLocal=false;
       const norm = x => String(x || '').toLowerCase().replace(/[^a-z0-9 ]/g,'').replace(/ +/g,' ').trim();
       const echo = norm(this.echoText), heard = norm(clean);
       if (echo && heard.length >= 3 && heard === echo && ev.t <= this.muteUntil + 400 && ev.t >= (this.echoStart || -1e9)) {
@@ -437,13 +553,14 @@ onmessage = async (e) => {
       const bad = /^(?:\[.*\]|\(.*\)|you\.?|\.+)?$/i.test(clean) || (ev.dur < 0.3 && /^thank you\.?$/i.test(clean));
       ev.pending = false; ev.audio = null; ev.text = bad ? '' : clean;
       if (ev.text) {
+        this.lastRecognitionAt = performance.now();
         const u = understand(ev.text, ev.names || this.names);
         const reliable = (ev.finals.length && (ev.conf >= .32 || !ev.conf) && clean === ev.finals.join(' ').trim()) || (ev.worker && clean !== ev.interim);
         ev.sev = reliable ? u.sev : 0;
         const understood = reliable ? u.intents : u.intents.filter(k=>!['direct_accuse','accuse'].includes(k));
         ev.intents = (understood.length ? understood : ['speech']).concat(ev.pros || []);
         this.lastText = ev.text; this.lastTextT = performance.now();
-      } else ev.intents = ['speech', 'nowords'].concat(ev.pros || []);
+      } else { ev.intents = ['speech', 'nowords'].concat(ev.pros || []); this.lastMissAt = performance.now(); if (!this.whisperReady && !this.srHits && !this.worker) this.status = this.phrases ? 'Local phrases ready' : 'Voice only: words not recognized'; }
     }
     // Emit once, regardless of which recognizer completes first. Keep the next utterance independent.
     take(now) {
@@ -453,17 +570,22 @@ onmessage = async (e) => {
         if (e.taken) continue;
         if (e.pending && e.browser && now >= e.deadline) {
           const final = e.finals.join(' ').trim();
-          if (final && (e.conf >= .32 || !e.conf || !this.whisperReady)) { this.srHits = (this.srHits || 0) + 1; this.srMiss = 0; this.mode = 'words'; this.status = 'Understands your words'; this.resolve(e.seq, final); }
+          if (final && (e.conf >= .32 || !e.conf || !this.whisperReady)) { this.nativeSuccess(); this.resolve(e.seq, final); }
           else {
             if (final && !e.interim) e.interim=final;
-            if (++this.srMiss >= 2 && this.sr) this.dropSR();
+            if (++this.srMiss >= 2 && !this.whisperReady) { this.startWhisper(this.src); if (!this.srHits) this.status = 'Waiting for speech recognition'; }
             this.fallback(e, now);
           }
         }
+        if (e.pending && e.worker && this.whisperFailed) this.resolve(e.seq,e.interim);
+        if (e.pending && e.worker && e.phrase && now-e.t>3500) this.resolve(e.seq,e.phrase);
+        if (e.pending && e.browser && e.phrase && !e.interim && !e.finals.length && !this.whisperReady && now-e.t>650) this.resolve(e.seq,e.phrase);
+        if (e.pending && !e.browser && !e.worker && e.checking && now>=e.deadline) { e.checking=false; this.fallback(e,now); }
+        if (e.pending && e.waitingModel && (this.whisperReady || this.whisperFailed)) this.fallback(e, now);
         if (e.pending && now >= e.deadline) {
           this.resolve(e.seq, e.interim || '');
           // A stuck inference must not permanently block subsequent utterances.
-          if (this.asrBusy === e.seq) { this.asrBusy = null; this.whisperFail('recognizer timed out'); this.asrJobs.length = 0; }
+          // The independent watchdog owns worker recovery even after this turn expires.
         }
         if (!e.pending) { e.taken = true; if (!e.discard) out.push(e); }
       }
